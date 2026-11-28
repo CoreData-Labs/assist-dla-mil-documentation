@@ -31,6 +31,12 @@ DATE_SELECTOR = "#DropDownListDate"
 # Define the maximum time to wait for HTTP requests in milliseconds.
 REQUEST_TIMEOUT = 60000
 
+# Define the pause between real downloads in seconds to be polite to the server.
+DOWNLOAD_DELAY = 0.3
+
+# Compile the expected YYYY-MM-DD.pdf filename pattern once for reuse.
+FILENAME_PATTERN = re.compile(r"\d{4}-\d{2}-\d{2}\.pdf", re.IGNORECASE)
+
 # Configure logging to display DEBUG and higher severity messages.
 logging.basicConfig(
     # Set the minimum logging level to DEBUG.
@@ -43,13 +49,23 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
+# Define a function that reports whether a complete copy of a PDF is already saved.
+def already_downloaded(filename):
+
+    # Build the path where this PDF would be stored locally.
+    output_file = OUTPUT_DIRECTORY / filename
+
+    # Return True only if the file exists and is not empty.
+    return output_file.exists() and output_file.stat().st_size > 0
+
+
 # Define an asynchronous function to extract all available years.
 async def get_available_years(page):
 
     # Log that year extraction has started.
     logger.info("Extracting available years.")
 
-    # Locate every option inside the year dropdown and extract its value.
+    # Locate every option inside the year dropdown and keep values that look like years.
     years = await page.locator(f"{YEAR_SELECTOR} option").evaluate_all("""
         options => options
             .map(option => option.value)
@@ -68,6 +84,21 @@ async def select_year(page, year):
 
     # Log the year currently being processed.
     logger.info("Selecting year: %s", year)
+
+    # Read the year that the dropdown currently has selected.
+    current_year = await page.locator(YEAR_SELECTOR).input_value()
+
+    # Check whether the requested year is already selected (no postback would fire).
+    if current_year == year:
+
+        # Log that the postback is being skipped because nothing will change.
+        logger.info("Year %s is already selected; no postback needed.", year)
+
+        # Wait until the PDF date dropdown is visible.
+        await page.locator(DATE_SELECTOR).wait_for(state="visible")
+
+        # Return early because the page already shows this year's data.
+        return
 
     # Start waiting for the ASP.NET POST response before selecting the year.
     async with page.expect_response(
@@ -91,6 +122,9 @@ async def select_year(page, year):
         # Raise an exception if the year selection request failed.
         raise RuntimeError(f"Year {year} returned HTTP {response.status}")
 
+    # Wait for the re-rendered page to finish loading after the postback.
+    await page.wait_for_load_state("domcontentloaded")
+
     # Wait until the PDF date dropdown is visible after the postback.
     await page.locator(DATE_SELECTOR).wait_for(state="visible")
 
@@ -101,7 +135,7 @@ async def select_year(page, year):
 # Define an asynchronous function to extract PDF filenames for the selected year.
 async def extract_pdf_filenames(page):
 
-    # Locate every option in the PDF date dropdown and extract its value.
+    # Locate every option in the PDF date dropdown and keep values that look like PDF names.
     filenames = await page.locator(f"{DATE_SELECTOR} option").evaluate_all("""
         options => options
             .map(option => option.value)
@@ -121,7 +155,7 @@ async def extract_pdf_filenames(page):
 async def download_pdf(request_context, filename):
 
     # Validate the filename against the expected YYYY-MM-DD.pdf format.
-    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}\.pdf", filename, re.IGNORECASE):
+    if not FILENAME_PATTERN.fullmatch(filename):
 
         # Log a warning when the filename does not match the expected format.
         logger.warning("Invalid PDF filename: %s", filename)
@@ -132,17 +166,11 @@ async def download_pdf(request_context, filename):
     # Create the output directory if it does not already exist.
     OUTPUT_DIRECTORY.mkdir(parents=True, exist_ok=True)
 
-    # Construct the destination path using the original PDF filename.
+    # Construct the final destination path using the original PDF filename.
     output_file = OUTPUT_DIRECTORY / filename
 
-    # Check whether a nonempty copy of the PDF already exists.
-    if output_file.exists() and output_file.stat().st_size > 0:
-
-        # Log that the existing PDF will not be downloaded again.
-        logger.debug("Already downloaded: %s", filename)
-
-        # Return True because the PDF is already available locally.
-        return True
+    # Construct a temporary path so a half-written file is never mistaken for a finished one.
+    temporary_file = OUTPUT_DIRECTORY / (filename + ".part")
 
     # Construct the complete PDF download URL.
     pdf_url = PDF_BASE_URL + filename
@@ -177,8 +205,11 @@ async def download_pdf(request_context, filename):
             # Return False to avoid saving invalid response content.
             return False
 
-        # Write the downloaded PDF bytes to the destination file.
-        output_file.write_bytes(pdf_content)
+        # Write the downloaded PDF bytes to the temporary file first.
+        temporary_file.write_bytes(pdf_content)
+
+        # Atomically rename the temporary file to its final name once fully written.
+        temporary_file.replace(output_file)
 
         # Log the filename and downloaded file size in kilobytes.
         logger.info("Downloaded: %s (%.2f KB)", filename, len(pdf_content) / 1024)
@@ -192,6 +223,9 @@ async def download_pdf(request_context, filename):
         # Log the complete exception traceback for debugging.
         logger.exception("Failed to download: %s", filename)
 
+        # Remove any leftover temporary file so it cannot pile up.
+        temporary_file.unlink(missing_ok=True)
+
         # Return False because the download operation failed.
         return False
 
@@ -199,13 +233,19 @@ async def download_pdf(request_context, filename):
 # Define the main asynchronous function that coordinates the downloader.
 async def main():
 
+    # Initialize the list of years so the summary works even if discovery fails.
+    years = []
+
     # Initialize the number of successfully downloaded PDFs.
     total_downloaded = 0
+
+    # Initialize the number of PDFs skipped because they already exist.
+    total_skipped = 0
 
     # Initialize the number of failed PDF downloads.
     total_failed = 0
 
-    # Create a set to prevent downloading duplicate PDF filenames.
+    # Create a set to prevent processing duplicate PDF filenames within this run.
     processed_files = set()
 
     # Create the PDF output directory if it does not already exist.
@@ -255,7 +295,7 @@ async def main():
                     # Iterate through every discovered PDF filename.
                     for filename in filenames:
 
-                        # Skip filenames that have already been processed.
+                        # Skip filenames that have already been processed in this run.
                         if filename in processed_files:
 
                             # Continue with the next PDF filename.
@@ -264,19 +304,35 @@ async def main():
                         # Register the filename to prevent duplicate processing.
                         processed_files.add(filename)
 
+                        # Check whether this PDF is already saved from an earlier run.
+                        if already_downloaded(filename):
+
+                            # Log that the file is being skipped.
+                            logger.info("Skipping (already exists): %s", filename)
+
+                            # Count the file as skipped.
+                            total_skipped += 1
+
+                            # Move on to the next PDF without downloading or waiting.
+                            continue
+
                         # Download the PDF using the browser context session.
                         success = await download_pdf(context.request, filename)
 
                         # Increment the successful download counter.
                         if success:
+
+                            # Add one to the successful download total.
                             total_downloaded += 1
 
-                        # Increment the failed download counter.
+                        # Handle the case where the download failed.
                         else:
+
+                            # Add one to the failed download total.
                             total_failed += 1
 
                         # Wait briefly before requesting another PDF.
-                        await asyncio.sleep(0.3)
+                        await asyncio.sleep(DOWNLOAD_DELAY)
 
                 # Catch errors associated with processing the current year.
                 except Exception:
@@ -304,6 +360,9 @@ async def main():
 
     # Log the total number of successful downloads.
     logger.info("Successfully downloaded: %s", total_downloaded)
+
+    # Log the total number of PDFs skipped because they already existed.
+    logger.info("Skipped (already existed): %s", total_skipped)
 
     # Log the total number of failed downloads.
     logger.info("Failed downloads: %s", total_failed)
